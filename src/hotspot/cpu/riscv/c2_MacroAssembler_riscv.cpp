@@ -3155,12 +3155,110 @@ void C2_MacroAssembler::string_indexof_char_v(Register str1, Register cnt1,
                                               Register ch, Register result,
                                               Register tmp1, Register tmp2,
                                               bool isL) {
-  mv(result, zr);
-
-  Label loop, MATCH, DONE;
+  Label loop, MATCH, NOMATCH, DONE;
   Assembler::SEW sew = isL ? Assembler::e8 : Assembler::e16;
+
+  if (isL && UseFastStringIndexOfChar) {
+    assert_different_registers(str1, cnt1, ch, result, tmp1, tmp2, t0);
+    Label SHORT_16B;
+
+    // Fast-path dispatch for Latin1 indexOfChar to avoid unconditional LMUL=m4
+    // vector setup, multi-register uOp splitting, and vector-to-GPR extraction
+    // overhead on empty strings, short strings, or early delimiter hits:
+    //   1. cnt1 == 0     : return -1 immediately.
+    //   2. cnt1 >= 16    : probe the first 16 bytes in scalar GPRs via Zbb;
+    //                      on miss, advance by 16 and enter the m4 vector loop.
+    //   3. 1 <= cnt1 < 16: single non-looping 16-byte RVV probe with (ta, ma).
+    beqz(cnt1, NOMATCH);
+    slti(t0, cnt1, 16);
+    bnez(t0, SHORT_16B);
+
+    if (UseZbb && !AvoidUnalignedAccesses) {
+      Label VEC_AFTER_16B;
+
+      // Broadcast target byte ch[7:0] across all 8 bytes of t0.
+      zext_b(t0, ch);
+      slli(result, t0, 8);
+      orr(t0, t0, result);
+      slli(result, t0, 16);
+      orr(t0, t0, result);
+      slli(result, t0, 32);
+      orr(t0, t0, result);
+
+      // Load 16 bytes into two GPRs. XOR turns matching bytes into 0x00, and
+      // orc.b maps 0x00 -> 0x00 and any non-zero byte -> 0xFF. Thus a word has
+      // no match iff orc.b produces -1 (all 1s), and ((tmp1 & tmp2) + 1 == 0)
+      // tests whether all 16 bytes missed with a single branch.
+      ld(tmp1, Address(str1, 0));
+      ld(tmp2, Address(str1, 8));
+      xorr(tmp1, tmp1, t0);
+      xorr(tmp2, tmp2, t0);
+      orc_b(tmp1, tmp1);
+      orc_b(tmp2, tmp2);
+      andr(t0, tmp1, tmp2);
+      addi(t0, t0, 1);
+      beqz(t0, VEC_AFTER_16B);
+
+      // Bitwise NOT flips matching bytes to 0xFF and non-matching bytes to 0x00
+      // so ctz locates the first matching byte (bit_index >> 3).
+      // If tmp1 != 0 (match in [0..7]), tmp2 is zeroed out; if tmp1 == 0
+      // (match only in [8..15]), ctz(0) == 64 (8 bytes after >> 3), so adding
+      // the high-word offset yields 8 + high_index branchlessly.
+      notr(tmp1, tmp1);
+      notr(tmp2, tmp2);
+      ctz(result, tmp1);
+      ctz(tmp2, tmp2);
+      if (UseZicond) {
+        czero_nez(tmp2, tmp2, tmp1);
+        add(result, result, tmp2);
+        srli(result, result, 3);
+      } else {
+        seqz(t0, tmp1);
+        srli(result, result, 3);
+        srli(tmp2, tmp2, 3);
+        neg(t0, t0);
+        andr(tmp2, tmp2, t0);
+        addw(result, result, tmp2);
+      }
+      j(DONE);
+
+      // First 16 bytes missed: advance pointers/remaining count by 16 and fall
+      // into the LMUL=m4 vector loop for bulk scanning on longer strings.
+      bind(VEC_AFTER_16B);
+      subi(cnt1, cnt1, 16);
+      beqz(cnt1, NOMATCH);
+      mv(result, 16);
+      addi(str1, str1, 16);
+      j(loop);
+    } else {
+      mv(result, zr);
+      j(loop);
+    }
+
+    // 1 <= cnt1 <= 15: use the smallest LMUL whose VLMAX covers 16 bytes with
+    // tail/mask-agnostic (ta, ma) policy to avoid m4 uOp splitting and false
+    // register-merging dependencies. vfirst.m returns the match index or -1.
+    bind(SHORT_16B);
+    Assembler::LMUL lmul_16b = (MaxVectorSize >= 64) ? Assembler::mf4
+                             : (MaxVectorSize >= 32) ? Assembler::mf2
+                                                     : Assembler::m1;
+    vsetvli(zr, cnt1, Assembler::e8, lmul_16b, Assembler::ma, Assembler::ta);
+    vle8_v(v4, str1);
+    vmseq_vx(v4, v4, ch);
+    vfirst_m(result, v4);
+    j(DONE);
+  } else {
+    mv(result, zr);
+  }
+
   bind(loop);
-  vsetvli(tmp1, cnt1, sew, Assembler::m4);
+  if (isL && UseFastStringIndexOfChar) {
+    // Enable (ta, ma) so vector register renaming avoids false dependencies on
+    // previous elements of v4..v7 across loop iterations.
+    vsetvli(tmp1, cnt1, sew, Assembler::m4, Assembler::ma, Assembler::ta);
+  } else {
+    vsetvli(tmp1, cnt1, sew, Assembler::m4);
+  }
   vlex_v(v4, str1, sew);
   vmseq_vx(v4, v4, ch);
   vfirst_m(tmp2, v4);
@@ -3172,6 +3270,7 @@ void C2_MacroAssembler::string_indexof_char_v(Register str1, Register cnt1,
   add(str1, str1, tmp1);
   bnez(cnt1, loop);
 
+  bind(NOMATCH);
   mv(result, -1);
   j(DONE);
 
