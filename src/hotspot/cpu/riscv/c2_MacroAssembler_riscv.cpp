@@ -3160,7 +3160,9 @@ void C2_MacroAssembler::string_indexof_char_v(Register str1, Register cnt1,
   Label loop, MATCH, DONE;
   Assembler::SEW sew = isL ? Assembler::e8 : Assembler::e16;
   bind(loop);
-  vsetvli(tmp1, cnt1, sew, Assembler::m4);
+  // Use fractional LMUL=mf2 with tail/mask-agnostic (ta, ma) policy to avoid
+  // multi-register uOp splitting and undisturbed destination merging overhead.
+  vsetvli(tmp1, cnt1, sew, Assembler::mf2, Assembler::ma, Assembler::ta);
   vlex_v(v4, str1, sew);
   vmseq_vx(v4, v4, ch);
   vfirst_m(tmp2, v4);
